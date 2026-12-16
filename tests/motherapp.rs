@@ -241,7 +241,10 @@ fn serve_over_stdio() {
     let v = s.action("view", json!({"id": label, "script": true}));
     let d = &v["details"];
     assert_eq!(d["via"], json!("go"));
+    #[cfg(target_os = "linux")]
     assert!(d["os"].as_str().unwrap().starts_with("Linux "), "{d}");
+    #[cfg(windows)]
+    assert!(d["os"].as_str().unwrap().starts_with("Windows "), "{d}");
     assert!(d.get("fetchAddr").is_none() && d.get("fetchAgent").is_none(), "{d}");
     assert!(d.get("tty").is_none(), "stdin was no terminal: {d}");
 
@@ -413,7 +416,10 @@ fn fetch_details_only_in_view() {
     assert_eq!(d["fetchAgent"], json!("curl/e2e <i>agent</i>"));
     assert!(d.get("fetchCountry").is_none(), "{d}");
     let os = d["os"].as_str().unwrap();
+    #[cfg(target_os = "linux")]
     assert!(os.starts_with("Linux ") && os.split(' ').count() >= 3, "{os}");
+    #[cfg(windows)]
+    assert!(os.split(' ').count() >= 3, "{os}");
     assert!(d.get("tty").is_none());
     assert_eq!(v["text"], json!("fetched-run\n"));
 

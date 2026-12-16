@@ -61,8 +61,30 @@ pub fn cloudflared_args(port: u16) -> [String; 4] {
     ]
 }
 
+#[cfg(windows)]
+pub fn exec_cloudflared(_bin: &std::path::Path, _port: u16) -> anyhow::Error {
+    anyhow::anyhow!(
+        "tunnel-exec is not used on Windows: the daemon starts cloudflared itself inside a \
+         job object that is closed (and cloudflared killed) when the daemon exits"
+    )
+}
+
+#[cfg(windows)]
+fn cloudflared_job() -> Option<&'static crate::winproc::Job> {
+    static JOB: std::sync::OnceLock<Option<crate::winproc::Job>> = std::sync::OnceLock::new();
+    JOB.get_or_init(|| match crate::winproc::Job::new(true) {
+        Ok(j) => Some(j),
+        Err(e) => {
+            eprintln!("nebula daemon: warning: cannot create a job object for cloudflared: {e}");
+            None
+        }
+    })
+    .as_ref()
+}
+
 /// `nebula tunnel-exec <cloudflared> <port>` (internal): become cloudflared,
 /// with a parent-death signal so it never outlives the daemon.
+#[cfg(unix)]
 pub fn exec_cloudflared(bin: &std::path::Path, port: u16) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
     let parent = rustix::process::getppid();
@@ -81,6 +103,29 @@ pub fn exec_cloudflared(bin: &std::path::Path, port: u16) -> anyhow::Error {
     anyhow::anyhow!("cannot exec {}: {err}", bin.display())
 }
 
+#[cfg(windows)]
+pub fn find_cloudflared() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("NEBULA_CLOUDFLARED").filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for var in ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"] {
+        if let Some(d) = std::env::var_os(var).filter(|d| !d.is_empty()) {
+            dirs.push(PathBuf::from(d).join("cloudflared"));
+        }
+    }
+    if let Some(d) = std::env::var_os("USERPROFILE").filter(|d| !d.is_empty()) {
+        dirs.push(PathBuf::from(d).join(".local").join("bin"));
+    }
+    dirs.into_iter()
+        .map(|d| d.join("cloudflared.exe"))
+        .find(|p| p.is_file())
+}
+
+#[cfg(unix)]
 pub fn find_cloudflared() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("NEBULA_CLOUDFLARED").filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
@@ -139,6 +184,31 @@ async fn sleep_or_shutdown(d: Duration, shutdown: &mut watch::Receiver<bool>) ->
     }
 }
 
+#[cfg(windows)]
+async fn terminate(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+}
+
+#[cfg(windows)]
+pub fn reap_stale_cloudflared(conn: &rusqlite::Connection) {
+    let Ok(Some(pid)) = db::get_kv(conn, "cloudflared_pid") else {
+        return;
+    };
+    let _ = db::set_kv(conn, "cloudflared_pid", "");
+    let Ok(pid) = pid.parse::<u32>() else { return };
+    let is_ours = crate::winproc::process_args(pid).is_some_and(|args| {
+        args.first()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("cloudflared"))
+            && args.iter().any(|a| a == "--no-autoupdate")
+            && args.iter().any(|a| a.contains("127.0.0.1"))
+    });
+    if is_ours {
+        eprintln!("nebula daemon: stopping stale cloudflared (pid {pid})");
+        crate::winproc::terminate(pid, crate::winproc::EXIT_TERM);
+    }
+}
+
+#[cfg(unix)]
 async fn terminate(child: &mut tokio::process::Child) {
     if let Some(pid) = child
         .id()
@@ -155,6 +225,7 @@ async fn terminate(child: &mut tokio::process::Child) {
 }
 
 /// Kill a cloudflared left behind by a previous daemon that died without cleanup.
+#[cfg(unix)]
 pub fn reap_stale_cloudflared(conn: &rusqlite::Connection) {
     let Ok(Some(pid)) = db::get_kv(conn, "cloudflared_pid") else {
         return;
@@ -205,6 +276,7 @@ pub async fn supervise(app: Arc<App>, port: u16, mut shutdown: watch::Receiver<b
         // Started through `nebula tunnel-exec`, which asks the kernel to
         // SIGTERM cloudflared if this daemon dies (even by SIGKILL) and then
         // exec()s it, so the pid stays the same.
+        #[cfg(unix)]
         let mut command = match std::env::current_exe() {
             Ok(me) => {
                 let mut c = tokio::process::Command::new(me);
@@ -217,12 +289,34 @@ pub async fn supervise(app: Arc<App>, port: u16, mut shutdown: watch::Receiver<b
                 c
             }
         };
+        #[cfg(windows)]
+        let mut command = {
+            let mut c = tokio::process::Command::new(&bin);
+            c.args(cloudflared_args(port));
+            if cloudflared_job().is_some() {
+                c.creation_flags(crate::winproc::SUSPENDED);
+            }
+            c
+        };
         let spawned = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn();
+        #[cfg(windows)]
+        if let Ok(c) = &spawned
+            && let Some(job) = cloudflared_job()
+        {
+            if let Some(h) = c.raw_handle()
+                && let Err(e) = job.assign_handle(h as windows_sys::Win32::Foundation::HANDLE)
+            {
+                eprintln!("nebula daemon: warning: cloudflared is not tied to the daemon: {e}");
+            }
+            if let Some(pid) = c.id() {
+                crate::winproc::resume_process(pid);
+            }
+        }
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {

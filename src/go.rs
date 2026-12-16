@@ -6,7 +6,9 @@ use crate::hooks;
 use crate::util::{self, exit, sha256_hex};
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -22,6 +24,88 @@ impl Drop for TempScript {
     }
 }
 
+#[cfg(windows)]
+fn write_temp_script(body: &[u8]) -> Result<TempScript> {
+    let path = std::env::temp_dir().join(format!("nebula-go-{}.sh", util::new_token()?));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    let guard = TempScript(path);
+    f.write_all(body)?;
+    f.flush()?;
+    Ok(guard)
+}
+
+#[cfg(windows)]
+static GO_JOB: std::sync::OnceLock<crate::winproc::Job> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn install_signal_handling(child_pid: Arc<AtomicU32>, got_stop: Arc<AtomicBool>) {
+    crate::winproc::keep_running_on_interrupt(Box::new(move || {
+        got_stop.store(true, Ordering::SeqCst);
+        signal_child(child_pid.load(Ordering::SeqCst));
+    }));
+}
+
+#[cfg(windows)]
+fn signal_child(pid: u32) {
+    match GO_JOB.get() {
+        Some(job) => job.terminate(crate::winproc::EXIT_TERM),
+        None => util::signal_tree(pid, util::Sig::Term),
+    }
+}
+
+#[cfg(windows)]
+fn kill_child(pid: u32) {
+    match GO_JOB.get() {
+        Some(job) => job.terminate(crate::winproc::EXIT_KILL),
+        None => util::signal_tree(pid, util::Sig::Kill),
+    }
+}
+
+#[cfg(windows)]
+fn sh_command(script: &std::path::Path) -> std::result::Result<Command, String> {
+    let sh = crate::winproc::find_sh().ok_or_else(|| {
+        "no POSIX sh found: install Git for Windows (Git Bash) or set NEBULA_SH to a sh.exe"
+            .to_string()
+    })?;
+    let mut cmd = Command::new(sh);
+    cmd.arg(crate::winproc::sh_path_arg(script));
+    Ok(cmd)
+}
+
+#[cfg(unix)]
+fn sh_command(script: &std::path::Path) -> std::result::Result<Command, String> {
+    let mut cmd = Command::new("sh");
+    cmd.arg(script);
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+fn spawn_script(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let Ok(job) = crate::winproc::Job::new(false) else {
+        return cmd.spawn();
+    };
+    let (child, assigned) = crate::winproc::spawn_in_job(cmd, &job)?;
+    if assigned {
+        let _ = GO_JOB.set(job);
+    }
+    Ok(child)
+}
+
+#[cfg(unix)]
+fn spawn_script(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    cmd.spawn()
+}
+
+#[cfg(unix)]
+fn kill_child(pid: u32) {
+    util::signal_tree(pid, util::Sig::Kill);
+}
+
+#[cfg(unix)]
 fn write_temp_script(body: &[u8]) -> Result<TempScript> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -44,6 +128,7 @@ fn write_temp_script(body: &[u8]) -> Result<TempScript> {
 /// Keep `nebula go` alive on Ctrl-C (the script gets the signal from the
 /// terminal itself and we still have to record its exit code). SIGTERM/SIGHUP
 /// aimed at us are passed on to the script.
+#[cfg(unix)]
 fn install_signal_handling(child_pid: Arc<AtomicU32>, got_stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -82,8 +167,9 @@ fn install_signal_handling(child_pid: Arc<AtomicU32>, got_stop: Arc<AtomicBool>)
 
 /// Stop the script and everything it started (see `util::signal_tree` for
 /// why this is not a process-group kill).
+#[cfg(unix)]
 fn signal_child(pid: u32) {
-    util::signal_tree(pid, rustix::process::Signal::TERM);
+    util::signal_tree(pid, util::Sig::Term);
 }
 
 pub fn run(reference: &str) -> Result<i32> {
@@ -133,6 +219,14 @@ pub fn run(reference: &str) -> Result<i32> {
         );
         return Ok(exit::ERROR);
     }
+    #[cfg(windows)]
+    if crate::winproc::find_sh().is_none() {
+        eprintln!(
+            "nebula: no POSIX sh found for run {reference}: install Git for Windows (Git Bash) \
+             or set NEBULA_SH to a sh.exe; the run was not started"
+        );
+        return Ok(exit::ERROR);
+    }
     let script = write_temp_script(&body)?;
 
     let (host, user) = (util::hostname(), util::username());
@@ -167,17 +261,24 @@ pub fn run(reference: &str) -> Result<i32> {
     install_signal_handling(child_pid.clone(), got_stop.clone());
 
     let (mut reader, writer) = std::io::pipe()?;
-    let mut cmd = Command::new("sh");
-    cmd.arg(&script.0)
-        .stdin(Stdio::inherit())
-        .stdout(writer.try_clone()?)
-        .stderr(writer);
-    let spawned = cmd.spawn();
-    drop(cmd); // closes our copies of the pipe's write end
+    let spawned = match sh_command(&script.0) {
+        Ok(mut cmd) => {
+            cmd.stdin(Stdio::inherit())
+                .stdout(writer.try_clone()?)
+                .stderr(writer);
+            let spawned = spawn_script(&mut cmd).map_err(|e| format!("cannot start sh: {e}"));
+            drop(cmd); // closes our copies of the pipe's write end
+            spawned
+        }
+        Err(e) => {
+            drop(writer);
+            Err(e)
+        }
+    };
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            let msg = format!("nebula: cannot start sh: {e}\n");
+            let msg = format!("nebula: {e}\n");
             let _ = db::append_output(&mut conn, id, 0, msg.as_bytes());
             let _ = db::mark_done(&conn, id, 127, None);
             eprint!("{msg}");
@@ -273,7 +374,7 @@ pub fn run(reference: &str) -> Result<i32> {
             && stop_seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
         {
             force_killed = true;
-            util::signal_tree(child.id(), rustix::process::Signal::KILL);
+            kill_child(child.id());
         }
         if !cancelled && last_state_check.elapsed() >= Duration::from_secs(1) {
             last_state_check = Instant::now();
@@ -286,10 +387,13 @@ pub fn run(reference: &str) -> Result<i32> {
     }
 
     let status = status.expect("loop ends only with a status");
+    #[cfg(unix)]
     let code = status
         .code()
         .or_else(|| status.signal().map(|s| 128 + s))
         .unwrap_or(1);
+    #[cfg(windows)]
+    let code = status.code().unwrap_or(1);
     let recorded = db::mark_done(&conn, id, code as i64, Some(total as i64))?;
     drop(script);
     // Local runs must work without a daemon, so the completion hook of this

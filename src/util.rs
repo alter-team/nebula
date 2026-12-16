@@ -1,6 +1,7 @@
 //! Small helpers: time, randomness, encoding, hashing, identity.
 
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,9 +34,17 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
 pub fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(windows)]
+pub fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    crate::winproc::random_fill(&mut buf)?;
     Ok(buf)
 }
 
@@ -123,7 +132,24 @@ pub fn fmt_opt_time(ms: Option<i64>) -> String {
     ms.map(fmt_time).unwrap_or_else(|| "-".into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sig {
+    Term,
+    Kill,
+}
+
+#[cfg(unix)]
+impl Sig {
+    fn unix(self) -> rustix::process::Signal {
+        match self {
+            Sig::Term => rustix::process::Signal::TERM,
+            Sig::Kill => rustix::process::Signal::KILL,
+        }
+    }
+}
+
 /// All descendants of `pid` (children, their children, ...) from /proc.
+#[cfg(unix)]
 pub fn descendants(pid: u32) -> Vec<u32> {
     let mut parent_of: Vec<(u32, u32)> = Vec::new();
     if let Ok(dir) = std::fs::read_dir("/proc") {
@@ -162,7 +188,8 @@ pub fn descendants(pid: u32) -> Vec<u32> {
 /// Signal a process and everything it started. The processes are not moved
 /// to another process group (they must stay in the terminal's foreground
 /// group so sudo and /dev/tty prompts work), so they are found through /proc.
-pub fn signal_tree(pid: u32, sig: rustix::process::Signal) {
+#[cfg(unix)]
+pub fn signal_tree(pid: u32, sig: Sig) {
     if pid == 0 {
         return;
     }
@@ -170,11 +197,21 @@ pub fn signal_tree(pid: u32, sig: rustix::process::Signal) {
     all.insert(0, pid);
     for p in all {
         if let Some(p) = rustix::process::Pid::from_raw(p as i32) {
-            let _ = rustix::process::kill_process(p, sig);
+            let _ = rustix::process::kill_process(p, sig.unix());
         }
     }
 }
 
+#[cfg(windows)]
+pub fn signal_tree(pid: u32, sig: Sig) {
+    let code = match sig {
+        Sig::Term => crate::winproc::EXIT_TERM,
+        Sig::Kill => crate::winproc::EXIT_KILL,
+    };
+    crate::winproc::kill_tree(pid, code);
+}
+
+#[cfg(unix)]
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -184,10 +221,36 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+#[cfg(windows)]
+pub fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(unix)]
 pub fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
+#[cfg(windows)]
+pub fn is_root() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn username() -> String {
+    std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(unix)]
 pub fn username() -> String {
     let uid = rustix::process::geteuid().as_raw();
     if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
@@ -231,7 +294,19 @@ pub fn clean_ascii(s: &str, max: usize) -> String {
     out.trim_end().to_string()
 }
 
+#[cfg(windows)]
+pub fn stdin_tty() -> Option<String> {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal().then(|| "console".to_string())
+}
+
+#[cfg(windows)]
+pub fn local_os() -> String {
+    clean_ascii(&crate::winproc::os_version(), 120)
+}
+
 /// The terminal on stdin (`/dev/pts/3`), if there is one.
+#[cfg(unix)]
 pub fn stdin_tty() -> Option<String> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
@@ -243,6 +318,7 @@ pub fn stdin_tty() -> Option<String> {
 }
 
 /// This machine's `uname -srm`, from /proc (no process is started).
+#[cfg(unix)]
 pub fn local_os() -> String {
     let read = |f: &str| {
         std::fs::read_to_string(format!("/proc/sys/kernel/{f}"))
@@ -297,6 +373,31 @@ mod tests {
         assert_eq!(fmt_time(1_794_303_841_000), "2026-11-10 09:44:01Z");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn finds_descendants() {
+        let Some(sh) = crate::winproc::find_sh() else {
+            println!("SKIPPED: no sh.exe found");
+            return;
+        };
+        let job = crate::winproc::Job::new(false).unwrap();
+        let mut cmd = std::process::Command::new(sh);
+        cmd.args(["-c", "sleep 30 & sleep 30 & wait"]);
+        let (mut child, assigned) = crate::winproc::spawn_in_job(&mut cmd, &job).unwrap();
+        assert!(assigned);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let kids: Vec<u32> = job.pids().into_iter().filter(|p| *p != child.id()).collect();
+        assert!(kids.len() >= 2, "{kids:?}");
+        job.terminate(crate::winproc::EXIT_TERM);
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(crate::winproc::EXIT_TERM as i32));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        for k in kids {
+            assert!(!crate::winproc::alive(k), "child {k} survived");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn finds_descendants() {
         let mut child = std::process::Command::new("sh")
@@ -306,7 +407,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let kids = descendants(child.id());
         assert_eq!(kids.len(), 2, "{kids:?}");
-        signal_tree(child.id(), rustix::process::Signal::TERM);
+        signal_tree(child.id(), Sig::Term);
         let _ = child.wait();
         std::thread::sleep(std::time::Duration::from_millis(200));
         for k in kids {
@@ -327,7 +428,10 @@ mod tests {
         assert_eq!(clean_ascii("", 10), "");
         assert_eq!(clean_ascii("\u{1F600}\n", 10), "");
         let os = local_os();
+        #[cfg(target_os = "linux")]
         assert!(os.starts_with("Linux ") && os.split(' ').count() == 3, "{os}");
+        #[cfg(windows)]
+        assert!(os.starts_with("Windows ") && os.split(' ').count() == 3, "{os}");
     }
 
     #[test]

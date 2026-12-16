@@ -4,6 +4,7 @@
 use crate::util::{ct_eq, now_ms, sha256_hex};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -100,8 +101,20 @@ CREATE TABLE IF NOT EXISTS daemon (
 ) WITHOUT ROWID;
 ";
 
+#[cfg(windows)]
+pub fn data_dir() -> Result<PathBuf> {
+    if let Some(d) = std::env::var_os("NEBULA_HOME").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(d));
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|d| !d.is_empty())
+        .context("neither NEBULA_HOME nor LOCALAPPDATA is set")?;
+    Ok(PathBuf::from(base).join("nebula"))
+}
+
 /// Directory holding `nebula.db`: `$NEBULA_HOME`, else `$XDG_DATA_HOME/nebula`,
 /// else `~/.local/share/nebula`.
+#[cfg(unix)]
 pub fn data_dir() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("NEBULA_HOME").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(d));
@@ -121,11 +134,20 @@ pub fn db_path() -> Result<PathBuf> {
 
 /// True for an empty directory or one with nothing but Nebula's database files.
 fn holds_only_nebula_files(dir: &Path) -> bool {
+    #[cfg(unix)]
     const OURS: [&str; 4] = [
         "nebula.db",
         "nebula.db-wal",
         "nebula.db-shm",
         "nebula.db-journal",
+    ];
+    #[cfg(windows)]
+    const OURS: [&str; 5] = [
+        "nebula.db",
+        "nebula.db-wal",
+        "nebula.db-shm",
+        "nebula.db-journal",
+        "daemon.log",
     ];
     match std::fs::read_dir(dir) {
         Ok(entries) => entries.flatten().all(|e| {
@@ -142,6 +164,36 @@ pub fn open() -> Result<Connection> {
     open_in(&dir)
 }
 
+#[cfg(windows)]
+pub fn open_in(dir: &Path) -> Result<Connection> {
+    if !dir.is_dir() {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        if let Err(e) = crate::winproc::restrict_to_owner(dir) {
+            eprintln!(
+                "nebula: warning: cannot restrict {} to this user: {e}",
+                dir.display()
+            );
+        }
+    } else if holds_only_nebula_files(dir) {
+        let _ = crate::winproc::restrict_to_owner(dir);
+    }
+    let path = dir.join("nebula.db");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot create {}", path.display())),
+    }
+    let conn =
+        Connection::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    init(&conn)?;
+    Ok(conn)
+}
+
+#[cfg(unix)]
 pub fn open_in(dir: &Path) -> Result<Connection> {
     if !dir.is_dir() {
         std::fs::DirBuilder::new()
@@ -749,7 +801,25 @@ pub fn sweep(conn: &Connection) -> Result<usize> {
     Ok(expire_pending(conn)? + mark_lost(conn)? + reap_dead_hooks(conn)?)
 }
 
+#[cfg(windows)]
+pub fn pid_is_hook_runner(pid: i64) -> bool {
+    u32::try_from(pid)
+        .ok()
+        .and_then(crate::winproc::process_args)
+        .is_some_and(|args| args.iter().any(|a| a == "hook-run"))
+}
+
+#[cfg(windows)]
+pub fn pid_is_nebula_daemon(pid: u32) -> bool {
+    crate::winproc::process_args(pid).is_some_and(|args| {
+        args.first()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("nebula"))
+            && args.iter().any(|a| a == "daemon")
+    })
+}
+
 /// Whether `pid` is a live `nebula hook-run` process.
+#[cfg(unix)]
 pub fn pid_is_hook_runner(pid: i64) -> bool {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|c| {
@@ -1143,6 +1213,7 @@ pub struct DaemonInfo {
     pub tunnel_detail: Option<String>,
 }
 
+#[cfg(unix)]
 pub fn pid_is_nebula_daemon(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|c| {
@@ -1454,10 +1525,12 @@ mod tests {
 
     #[test]
     fn existing_dir_is_tightened_and_old_db_migrated() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("nebula-test-{}", crate::util::new_token().unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         // a database from the first version: no hook columns
         {
@@ -1479,8 +1552,13 @@ mod tests {
             .unwrap();
         }
         let conn = open_in(&dir).unwrap();
-        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        #[cfg(windows)]
+        assert!(acl_is_private(&dir));
         let run = get_run(&conn, 1).unwrap().unwrap();
         assert_eq!(run.stale_secs, 600);
         assert!(run.on_done.is_none() && !run.tmux_inline);
@@ -1511,6 +1589,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(windows)]
+    fn acl_lines(p: &Path) -> Vec<String> {
+        let out = std::process::Command::new("icacls").arg(p).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).replace(&*p.to_string_lossy(), "");
+        text.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| l.contains(":(") && l.ends_with(')'))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn acl_is_private(dir: &Path) -> bool {
+        let lines = acl_lines(dir);
+        lines.len() == 2 && lines.iter().all(|l| !l.contains("(I)"))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_acls() {
+        let dir =
+            std::env::temp_dir().join(format!("nebula-test-{}", crate::util::new_token().unwrap()));
+        let home = dir.join("nebula");
+        let conn = open_in(&home).unwrap();
+        set_kv(&conn, "k", "v").unwrap();
+        assert_eq!(get_kv(&conn, "k").unwrap().as_deref(), Some("v"));
+        assert!(acl_is_private(&home), "{:?}", acl_lines(&home));
+        for f in ["nebula.db", "nebula.db-wal"] {
+            let lines = acl_lines(&home.join(f));
+            assert!(lines.len() == 2 && lines.iter().all(|l| l.contains("(I)")), "{f}: {lines:?}");
+        }
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn file_modes() {
         let dir =

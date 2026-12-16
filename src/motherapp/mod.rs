@@ -27,7 +27,23 @@ macro_rules! say {
     }};
 }
 
+#[cfg(windows)]
+pub fn default_dir() -> Result<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .context("USERPROFILE is not set")?,
+        )
+        .join(".config"),
+    };
+    Ok(base.join("motherapp/tools").join(TOOL_ID))
+}
+
 /// `${XDG_CONFIG_HOME:-~/.config}/motherapp/tools/nebula`.
+#[cfg(unix)]
 pub fn default_dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(d) => PathBuf::from(d),

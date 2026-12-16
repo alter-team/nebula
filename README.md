@@ -56,6 +56,19 @@ mkdir -p ~/.claude/skills/nebula && nebula skill > ~/.claude/skills/nebula/SKILL
 
 Clipboard: uses `wl-copy`, `xclip` or `xsel` if installed; otherwise the Wayland data-control protocol; otherwise X11 (XWayland on GNOME). No external tool is required. The clipboard content lives in the `nebula run` process, so it is available until that command exits.
 
+### Windows
+
+Nebula also builds and runs natively on Windows 10/11 (x86_64, MSVC toolchain, `cargo build --release`). Remote runs work exactly as on Linux: the far side still gets the same POSIX `sh` one-liner and wrapper. What differs on this side:
+
+- **Needs** `cloudflared.exe` (found in `PATH` or `Program Files\cloudflared`, or `NEBULA_CLOUDFLARED`) and, for `nebula go` and `--on-done`, Git for Windows: its `bin\sh.exe` is used (or `NEBULA_SH`).
+- **Database**: `%LOCALAPPDATA%\nebula\nebula.db` unless `NEBULA_HOME` is set. A directory Nebula creates (or one holding only its files) gets a protected ACL: only the current user and SYSTEM, inherited by the database files. This is the 0700/0600 of Linux.
+- **Daemon**: `nebula daemon` in a terminal, or `nebula service install` (`--dry-run` prints it), which registers a per-user scheduled task `Nebula` (no admin needed) that starts at logon and runs `conhost --headless nebula service-run`; that process restarts the daemon if it exits (2 s, backing off to 60 s) and logs to `daemon.log` next to the database. `nebula service status` / `uninstall` query and remove it; uninstall also stops the running daemon. Completion hooks that are still running survive a stop, like `KillMode=process`.
+- **cloudflared** is started suspended inside a kill-on-close job object and then resumed, so it dies with the daemon even if the daemon is killed; a leftover from an earlier daemon is still stopped on the next start (its command line is checked first).
+- **`nebula go`** runs the script with Git's `sh` inside a job object; `nebula cancel` stops the whole job (exit 143). Ctrl-C reaches the script, not Nebula. `sudo` has no meaning; there is no root refusal. The recorded OS is `Windows <version> x86_64`.
+- **`--on-done`** runs through Git's `sh -c` (same `NEBULA_*` variables), or `cmd /c` if no `sh` is found; it is killed after 30 s together with everything it started (job object).
+- **`--tmux`** is refused (exit 125); use `--on-done`. The clipboard is the Windows clipboard (it keeps the content after `nebula run` exits).
+- **Tests**: `cargo test` runs the unit tests, `tests/motherapp.rs` and `tests/page.rs`; `tests/e2e.sh` needs Linux (`/proc`, `wget`, `pgrep`, `script`, tmux, POSIX modes) and is skipped.
+
 ## Usage
 
 The agent:
@@ -178,6 +191,7 @@ With `--uses` other than 1 see the rule in "One link, several executions".
 | `NEBULA_NO_TUNNEL=1` | daemon does not start `cloudflared` (local runs only) |
 | `NEBULA_TUNNEL_URL` | daemon does not start `cloudflared` and announces this fixed public address instead (your own reverse proxy or named tunnel; also used by the tests) |
 | `NEBULA_CLOUDFLARED` | path of the `cloudflared` binary |
+| `NEBULA_SH` | Windows only: the `sh.exe` used by `nebula go` and `--on-done` (default: Git for Windows) |
 
 The daemon is built on `tokio` and `hyper` (not `axum`: its `serve` has no header-read or idle timeouts, which a listener exposed through a tunnel needs).
 
@@ -227,7 +241,7 @@ The end-to-end script uses `curl`, `wget`, `sqlite3`, and, when installed, `busy
 
 ## Limits
 
-- Linux only (systemd user service, `/proc`).
+- Linux (systemd user service, `/proc`) and Windows (see "Windows" above); other Unixes are untested.
 - `nebula cancel` cannot stop a script that is already running on a remote machine; it only invalidates the run. A local `nebula go` run is stopped together with the processes it started (SIGTERM, SIGKILL after 5 s). They are found through `/proc` rather than by process group, because the script has to stay in the terminal's foreground group for `sudo` and `/dev/tty`; processes running as root through `sudo`, and ones that detached themselves, cannot be signalled.
 - When the far-side wrapper is killed, the script's own shell is stopped (TERM, then KILL after 5 s), but commands that shell had started may run on.
 - Output passes through pipes/files, not a pty, so programs see a non-terminal stdout (no colours, block buffering in some tools).

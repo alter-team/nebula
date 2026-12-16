@@ -23,10 +23,23 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+fn file_identity(m: std::fs::Metadata) -> (u64, u64) {
+    (m.dev(), m.ino())
+}
+
+#[cfg(windows)]
+fn file_identity(m: std::fs::Metadata) -> (u64, u64) {
+    (m.creation_time(), 0)
+}
 
 pub const TITLE: &str = "Nebula";
 pub const ICON: &str = "🌌";
@@ -148,7 +161,7 @@ impl<W: Write> Server<W> {
         let key = std::fs::metadata(self.dir.join("nebula.db"))
             .ok()
             .filter(|m| m.is_file())
-            .map(|m| (m.dev(), m.ino()));
+            .map(file_identity);
         if self.ro.as_ref().map(|(_, k)| *k) != key {
             self.ro = None;
         }
@@ -729,6 +742,7 @@ mod tests {
         s.poll();
         assert!(s.out.is_empty(), "{}", String::from_utf8_lossy(&s.out));
         drop(conn);
+        drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1035,6 +1049,7 @@ mod tests {
         assert_eq!(wal, 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_database_then_one_and_a_broken_one() {
         let dir = temp_dir();

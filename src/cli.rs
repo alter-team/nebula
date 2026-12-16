@@ -132,6 +132,15 @@ fn copy_to_clipboard(text: &str, hold: &mut Option<Hold>) -> String {
 /// `--tmux` / `--tmux=TARGET` to (target, server socket). Both come from the
 /// environment of this command, because the daemon that sends the notice
 /// later runs outside tmux.
+#[cfg(windows)]
+fn resolve_tmux(arg: Option<&str>) -> Result<Option<(String, Option<String>)>> {
+    if arg.is_none() {
+        return Ok(None);
+    }
+    bail!("--tmux is not available on Windows; use --on-done '<command>' to be notified");
+}
+
+#[cfg(unix)]
 fn resolve_tmux(arg: Option<&str>) -> Result<Option<(String, Option<String>)>> {
     let Some(arg) = arg else { return Ok(None) };
     let target = if arg.is_empty() {
@@ -167,19 +176,25 @@ pub fn current_one_liner(run: &Run, info: &DaemonInfo) -> Option<String> {
 /// start `nebula clipboard-hold <id>` in the background and relay its report.
 fn spawn_clipboard_holder(id: i64) -> String {
     use std::io::BufRead;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return format!("NOT on the clipboard ({e}), copy it from here"),
     };
-    let child = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .arg("clipboard-hold")
         .arg(id.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    let child = command
         .process_group(0) // not taken down with this command's process group
         .spawn();
+    #[cfg(windows)]
+    let child = crate::winproc::spawn_detached(&mut command);
     let mut child = match child {
         Ok(c) => c,
         Err(e) => return format!("NOT on the clipboard ({e}), copy it from here"),

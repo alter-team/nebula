@@ -502,6 +502,24 @@ pub fn configured_port() -> Result<u16> {
     }
 }
 
+#[cfg(windows)]
+async fn shutdown_signal() {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let mut c = ctrl_c().expect("install Ctrl-C handler");
+    let mut b = ctrl_break().expect("install Ctrl-Break handler");
+    let mut cl = ctrl_close().expect("install close handler");
+    let mut lo = ctrl_logoff().expect("install logoff handler");
+    let mut sd = ctrl_shutdown().expect("install shutdown handler");
+    tokio::select! {
+        _ = c.recv() => {}
+        _ = b.recv() => {}
+        _ = cl.recv() => {}
+        _ = lo.recv() => {}
+        _ = sd.recv() => {}
+    }
+}
+
+#[cfg(unix)]
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");

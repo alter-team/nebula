@@ -11,6 +11,8 @@ mod motherapp;
 mod service;
 mod tunnel;
 mod util;
+#[cfg(windows)]
+mod winproc;
 mod wrapper;
 
 use clap::{ArgGroup, Parser, Subcommand};
@@ -193,6 +195,12 @@ enum Cmd {
     /// Report what is on the clipboard and through which backend (diagnostic)
     #[command(name = "clipboard-check", hide = true)]
     ClipboardCheck,
+    #[cfg(windows)]
+    #[command(name = "service-run", hide = true)]
+    ServiceRun {
+        #[arg(long = "env", value_name = "NAME=VALUE")]
+        env: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -312,6 +320,8 @@ fn main() {
             MotherappCmd::Uninstall { dir, dry_run } => motherapp::uninstall(dir, dry_run),
             MotherappCmd::Serve { home } => motherapp::serve::run(home.as_deref()),
         },
+        #[cfg(windows)]
+        Cmd::ServiceRun { env } => service::service_run(&env),
         Cmd::ClipboardCheck => match clipboard::read_back() {
             Ok((text, how)) => {
                 println!("backend: {how}");

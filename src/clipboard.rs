@@ -7,12 +7,36 @@
 //! backends return a [`Hold`] that must be kept alive; `nebula run` keeps it
 //! until it exits.
 
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 /// Keeps in-process clipboard ownership alive.
+#[cfg_attr(windows, allow(dead_code))]
 pub struct Hold {
     _x11: Option<arboard::Clipboard>,
+}
+
+#[cfg(windows)]
+pub fn copy(text: &str) -> Outcome {
+    let result = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string()));
+    match result {
+        Ok(()) => Outcome::Copied {
+            how: "windows clipboard".into(),
+            hold: None::<Hold>,
+            in_process: false,
+        },
+        Err(e) => Outcome::Failed(format!("windows clipboard: {e}")),
+    }
+}
+
+#[cfg(windows)]
+pub fn read_back() -> Result<(String, &'static str), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.get_text()
+        .map(|t| (t, "windows clipboard"))
+        .map_err(|e| e.to_string())
 }
 
 pub enum Outcome {
@@ -24,20 +48,24 @@ pub enum Outcome {
         in_process: bool,
     },
     /// No display in this session: nothing to copy to.
+    #[cfg_attr(windows, allow(dead_code))]
     NoDisplay,
     Failed(String),
 }
 
+#[cfg(unix)]
 fn env_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
+#[cfg(unix)]
 fn in_path(tool: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn pipe_to(tool: &str, args: &[&str], text: &str) -> Result<(), String> {
     let mut child = Command::new(tool)
         .args(args)
@@ -59,6 +87,7 @@ fn pipe_to(tool: &str, args: &[&str], text: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
 fn wayland_data_control(text: &str) -> Result<(), String> {
     use wl_clipboard_rs::copy::{MimeType, Options, Source};
     // Not "foreground": the library serves paste requests from a background
@@ -71,12 +100,14 @@ fn wayland_data_control(text: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(unix)]
 fn x11(text: &str) -> Result<Hold, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(text.to_string()).map_err(|e| e.to_string())?;
     Ok(Hold { _x11: Some(cb) })
 }
 
+#[cfg(unix)]
 pub fn copy(text: &str) -> Outcome {
     let wayland = env_set("WAYLAND_DISPLAY");
     let x = env_set("DISPLAY");
@@ -136,6 +167,7 @@ pub fn copy(text: &str) -> Outcome {
 
 /// Read the clipboard back (used by the hidden `clipboard-check` command to
 /// verify from a second process that a copy really landed).
+#[cfg(unix)]
 pub fn read_back() -> Result<(String, &'static str), String> {
     if env_set("WAYLAND_DISPLAY") {
         use std::io::Read;

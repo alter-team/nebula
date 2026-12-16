@@ -4,8 +4,10 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(unix)]
 pub const UNIT_NAME: &str = "nebula.service";
 
+#[cfg(unix)]
 pub fn unit_path() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(d) => PathBuf::from(d),
@@ -20,6 +22,7 @@ pub fn unit_path() -> Result<PathBuf> {
 }
 
 /// Quote a value for a systemd unit file (`ExecStart=` word or `Environment=` item).
+#[cfg(unix)]
 fn unit_quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
@@ -36,6 +39,7 @@ fn unit_quote(s: &str) -> String {
 }
 
 /// The unit file text. `env` holds NEBULA_* settings to carry into the service.
+#[cfg(unix)]
 pub fn unit_text(exe: &Path, env: &[(String, String)]) -> String {
     let mut s = String::new();
     s.push_str("[Unit]\n");
@@ -86,6 +90,7 @@ fn carried_env() -> Vec<(String, String)> {
     .collect()
 }
 
+#[cfg(unix)]
 fn systemctl(args: &[&str], dry_run: bool) -> Result<bool> {
     println!("+ systemctl --user {}", args.join(" "));
     if dry_run {
@@ -99,6 +104,7 @@ fn systemctl(args: &[&str], dry_run: bool) -> Result<bool> {
     Ok(status.success())
 }
 
+#[cfg(unix)]
 pub fn install(dry_run: bool) -> Result<i32> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
@@ -136,6 +142,7 @@ pub fn install(dry_run: bool) -> Result<i32> {
     Ok(0)
 }
 
+#[cfg(unix)]
 pub fn uninstall(dry_run: bool) -> Result<i32> {
     let path = unit_path()?;
     if path.exists() || dry_run {
@@ -153,6 +160,7 @@ pub fn uninstall(dry_run: bool) -> Result<i32> {
     Ok(0)
 }
 
+#[cfg(unix)]
 pub fn status() -> Result<i32> {
     let path = unit_path()?;
     if !path.exists() {
@@ -167,7 +175,7 @@ pub fn status() -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -188,5 +196,302 @@ mod tests {
     fn quoting() {
         let t = unit_text(Path::new("/opt/my tools/100%/ne\"bula"), &[]);
         assert!(t.contains("ExecStart=\"/opt/my tools/100%%/ne\\\"bula\" daemon\n"));
+    }
+}
+
+#[cfg(windows)]
+pub const TASK_NAME: &str = "Nebula";
+
+#[cfg(windows)]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(windows)]
+fn conhost() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\conhost.exe")
+}
+
+#[cfg(windows)]
+fn task_user() -> Result<String> {
+    let user = std::env::var("USERNAME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .context("USERNAME is not set")?;
+    Ok(match std::env::var("USERDOMAIN").ok().filter(|v| !v.is_empty()) {
+        Some(d) => format!("{d}\\{user}"),
+        None => user,
+    })
+}
+
+#[cfg(windows)]
+pub fn task_arguments(exe: &Path, env: &[(String, String)]) -> Result<String> {
+    let mut args = format!("--headless \"{}\" service-run", exe.display());
+    for (k, v) in env {
+        if v.contains('"') {
+            bail!("{k} contains a double quote, which cannot be passed to the scheduled task");
+        }
+        args.push_str(&format!(" --env \"{k}={v}\""));
+    }
+    Ok(args)
+}
+
+#[cfg(windows)]
+pub fn task_xml(user: &str, command: &Path, arguments: &str) -> String {
+    let text = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Nebula - script relay daemon for AI coding agents</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        user = xml_escape(user),
+        command = xml_escape(&command.to_string_lossy()),
+        arguments = xml_escape(arguments)
+    );
+    text.replace('\n', "\r\n")
+}
+
+#[cfg(windows)]
+fn schtasks(args: &[&str], dry_run: bool, quiet: bool) -> Result<bool> {
+    println!("+ schtasks {}", args.join(" "));
+    if dry_run {
+        return Ok(true);
+    }
+    let mut cmd = Command::new("schtasks.exe");
+    cmd.args(args);
+    if quiet {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    let status = cmd.status().context("cannot run schtasks.exe")?;
+    Ok(status.success())
+}
+
+#[cfg(windows)]
+fn task_exists() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+pub fn install(dry_run: bool) -> Result<i32> {
+    let exe = std::env::current_exe()
+        .context("cannot determine the path of this executable")?;
+    let exe = std::path::absolute(&exe).unwrap_or(exe);
+    let arguments = task_arguments(&exe, &carried_env())?;
+    let xml = task_xml(&task_user()?, &conhost(), &arguments);
+    let file = std::env::temp_dir().join(format!("nebula-task-{}.xml", std::process::id()));
+    if dry_run {
+        println!("# would write the scheduled task definition {}:", file.display());
+        print!("{}", xml.replace("\r\n", "\n"));
+    } else {
+        let mut bytes = vec![0xff, 0xfe];
+        for u in xml.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&file, &bytes)
+            .with_context(|| format!("cannot write {}", file.display()))?;
+    }
+    let was_active = !dry_run && task_exists();
+    let file_arg = file.to_string_lossy().into_owned();
+    let created = schtasks(&["/Create", "/XML", &file_arg, "/TN", TASK_NAME, "/F"], dry_run, false);
+    if !dry_run {
+        let _ = std::fs::remove_file(&file);
+    }
+    if !created? {
+        bail!("schtasks /Create failed");
+    }
+    if was_active {
+        let _ = schtasks(&["/End", "/TN", TASK_NAME], dry_run, true)?;
+        stop_service_processes();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    if !schtasks(&["/Run", "/TN", TASK_NAME], dry_run, false)? {
+        bail!("schtasks /Run /TN {TASK_NAME} failed");
+    }
+    if !dry_run {
+        println!(
+            "nebula scheduled task installed (starts at logon, runs hidden); log: {}; check it with: nebula status",
+            log_path()?.display()
+        );
+    }
+    Ok(0)
+}
+
+#[cfg(windows)]
+fn stop_service_processes() {
+    let n = crate::winproc::terminate_matching(
+        |args| {
+            args.first()
+                .is_some_and(|a| a.to_ascii_lowercase().contains("nebula"))
+                && args.iter().any(|a| a == "service-run")
+        },
+        crate::winproc::EXIT_TERM,
+    );
+    if n > 0 {
+        println!("stopped {n} nebula service-run process(es) and the daemon they supervised");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(windows)]
+pub fn uninstall(dry_run: bool) -> Result<i32> {
+    if dry_run || task_exists() {
+        let _ = schtasks(&["/End", "/TN", TASK_NAME], dry_run, true)?;
+        if !dry_run {
+            stop_service_processes();
+        }
+        if !schtasks(&["/Delete", "/TN", TASK_NAME, "/F"], dry_run, false)? {
+            bail!("schtasks /Delete /TN {TASK_NAME} failed");
+        }
+    } else {
+        if !dry_run {
+            stop_service_processes();
+        }
+        println!("scheduled task {TASK_NAME} does not exist, nothing to remove");
+    }
+    Ok(0)
+}
+
+#[cfg(windows)]
+pub fn status() -> Result<i32> {
+    if !task_exists() {
+        println!("not installed (no scheduled task {TASK_NAME})");
+        return Ok(3);
+    }
+    println!("log: {}", log_path()?.display());
+    let status = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"])
+        .status()
+        .context("cannot run schtasks.exe")?;
+    Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(windows)]
+pub fn log_path() -> Result<PathBuf> {
+    Ok(crate::db::data_dir()?.join("daemon.log"))
+}
+
+#[cfg(windows)]
+pub fn service_run(env: &[String]) -> Result<i32> {
+    use std::time::{Duration, Instant};
+    for pair in env {
+        let (k, v) = pair
+            .split_once('=')
+            .with_context(|| format!("--env {pair:?} is not NAME=VALUE"))?;
+        if !k.starts_with("NEBULA_") {
+            bail!("--env {k}: only NEBULA_* variables are carried");
+        }
+        unsafe { std::env::set_var(k, v) };
+    }
+    let exe = std::env::current_exe().context("cannot determine the path of this executable")?;
+    let log = log_path()?;
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::winproc::exit_when_parent_exits();
+    let job = crate::winproc::Job::new_supervisor().ok();
+    let mut delay = Duration::from_secs(2);
+    loop {
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .with_context(|| format!("cannot open {}", log.display()))?;
+        let started = Instant::now();
+        let mut cmd = Command::new(&exe);
+        cmd.arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out);
+        let spawned = match &job {
+            Some(j) => crate::winproc::spawn_in_job(&mut cmd, j).map(|(c, _)| c),
+            None => cmd.spawn(),
+        };
+        let status = spawned.and_then(|mut c| c.wait());
+        let line = match &status {
+            Ok(s) => format!("nebula service: daemon exited ({s})"),
+            Err(e) => format!("nebula service: cannot start the daemon: {e}"),
+        };
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log) {
+            use std::io::Write;
+            let _ = writeln!(f, "{} {line}", crate::util::fmt_time(crate::util::now_ms()));
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            delay = Duration::from_secs(2);
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_definition() {
+        let exe = Path::new(r"C:\Users\u\.local\bin\nebula.exe");
+        let args = task_arguments(exe, &[("NEBULA_PORT".into(), "7500".into())]).unwrap();
+        assert_eq!(
+            args,
+            r#"--headless "C:\Users\u\.local\bin\nebula.exe" service-run --env "NEBULA_PORT=7500""#
+        );
+        let xml = task_xml(r"PC\u&v", Path::new(r"C:\Windows\System32\conhost.exe"), &args);
+        assert!(xml.contains("<UserId>PC\\u&amp;v</UserId>"));
+        assert!(xml.contains("<Command>C:\\Windows\\System32\\conhost.exe</Command>"));
+        assert!(xml.contains("service-run --env &quot;NEBULA_PORT=7500&quot;</Arguments>"));
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(task_arguments(exe, &[("NEBULA_HOME".into(), "a\"b".into())]).is_err());
     }
 }

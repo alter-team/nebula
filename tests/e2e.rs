@@ -1,5 +1,6 @@
 //! Runs `tests/e2e.sh` against the freshly built binary on two free ports.
 //! The script uses a temporary NEBULA_HOME and NEBULA_NO_TUNNEL=1.
+#![cfg(unix)]
 
 use std::net::TcpListener;
 use std::process::Command;

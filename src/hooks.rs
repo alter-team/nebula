@@ -15,6 +15,7 @@
 use crate::db::{self, Run};
 use rusqlite::Connection;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ pub const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INLINE_MAX_BYTES: usize = 200;
 /// Stored output larger than this is not even looked at for inlining.
 const INLINE_MAX_RAW: i64 = 4096;
+#[cfg_attr(windows, allow(dead_code))]
 const NAME_MAX_CHARS: usize = 40;
 
 fn is_format_char(c: char) -> bool {
@@ -143,16 +145,19 @@ pub fn inline_result(raw: &[u8]) -> Option<String> {
 ///
 /// The fixed parts are made of letters, digits, `[`, `]`, `:`, `#` and spaces
 /// only; the name and the result are passed through [`sanitize`].
+#[cfg_attr(windows, allow(dead_code))]
 pub fn notice(run: &Run, inline: Option<&str>) -> String {
     notice_with(run, inline.map(|t| format!("\"{t}\"")))
 }
 
 /// The notice as it is stored on the run: the inlined text is never written
 /// to the database (it would outlive `--delete-after` / `rm --output-only`).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn notice_redacted(run: &Run, inline: Option<&str>) -> String {
     notice_with(run, inline.map(|t| format!("<{} bytes inlined>", t.len())))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn notice_with(run: &Run, result: Option<String>) -> String {
     let mut s = format!("[nebula: {} #{}", run.state, run.label());
     if let Some(name) = run.name.as_deref() {
@@ -196,8 +201,20 @@ fn run_timed(mut cmd: Command, capture_stderr: bool) -> (bool, String) {
         Stdio::null()
     });
     // own process group: a timeout kills the command and what it started
+    #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = match cmd.spawn() {
+    #[cfg(unix)]
+    let spawned = cmd.spawn();
+    #[cfg(windows)]
+    let (spawned, job) = match crate::winproc::Job::new(false) {
+        Ok(j) => match crate::winproc::spawn_in_job(&mut cmd, &j) {
+            Ok((c, true)) => (Ok(c), Some(j)),
+            Ok((c, false)) => (Ok(c), None),
+            Err(e) => (Err(e), None),
+        },
+        Err(_) => (cmd.spawn(), None),
+    };
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => return (false, format!("could not start: {e}")),
     };
@@ -206,8 +223,14 @@ fn run_timed(mut cmd: Command, capture_stderr: bool) -> (bool, String) {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if started.elapsed() >= HOOK_TIMEOUT => {
+                #[cfg(unix)]
                 if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
                     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
+                #[cfg(windows)]
+                match &job {
+                    Some(j) => j.terminate(crate::winproc::EXIT_KILL),
+                    None => crate::util::signal_tree(child.id(), crate::util::Sig::Kill),
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -237,10 +260,33 @@ fn run_timed(mut cmd: Command, capture_stderr: bool) -> (bool, String) {
     }
 }
 
-fn run_on_done(run: &Run, command: &str) -> String {
+#[cfg(unix)]
+fn on_done_command(command: &str) -> Command {
     let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
+    cmd.arg("-c").arg(command);
+    cmd
+}
+
+#[cfg(windows)]
+fn on_done_command(command: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    match crate::winproc::find_sh() {
+        Some(sh) => {
+            let mut cmd = Command::new(sh);
+            cmd.arg("-c").arg(command);
+            cmd
+        }
+        None => {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/d").arg("/s").arg("/c").raw_arg(format!("\"{command}\""));
+            cmd
+        }
+    }
+}
+
+fn run_on_done(run: &Run, command: &str) -> String {
+    let mut cmd = on_done_command(command);
+    cmd
         // `42`, or `42.2` for an execution of a multi-use run
         .env("NEBULA_RUN", run.label())
         .env(
@@ -261,6 +307,7 @@ fn run_on_done(run: &Run, command: &str) -> String {
     format!("on-done: {}", run_timed(cmd, false).1)
 }
 
+#[cfg(unix)]
 fn tmux_cmd(socket: Option<&str>) -> Command {
     let mut cmd = Command::new("tmux");
     if let Some(s) = socket.filter(|s| !s.is_empty()) {
@@ -269,6 +316,12 @@ fn tmux_cmd(socket: Option<&str>) -> Command {
     cmd
 }
 
+#[cfg(windows)]
+fn run_tmux(_run: &Run, _target: &str, _inline: Option<&str>) -> String {
+    "tmux: skipped (not available on Windows)".to_string()
+}
+
+#[cfg(unix)]
 fn run_tmux(run: &Run, target: &str, inline: Option<&str>) -> String {
     let text = notice(run, inline);
     let socket = run.tmux_socket.as_deref();
@@ -330,6 +383,7 @@ pub fn fire(conn: &Connection, id: i64) -> bool {
             return false;
         }
     }
+    #[cfg(unix)]
     let spawned = std::env::current_exe().and_then(|exe| {
         Command::new(exe)
             .arg("hook-run")
@@ -341,6 +395,17 @@ pub fn fire(conn: &Connection, id: i64) -> bool {
             // terminal or the end of the firing process do not reach it
             .process_group(0)
             .spawn()
+    });
+    #[cfg(windows)]
+    let spawned = std::env::current_exe().and_then(|exe| {
+        crate::winproc::spawn_detached(
+            Command::new(exe)
+                .arg("hook-run")
+                .arg(id.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
     });
     match spawned {
         Ok(mut child) => {
