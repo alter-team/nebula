@@ -82,9 +82,66 @@ fn cloudflared_job() -> Option<&'static crate::winproc::Job> {
     .as_ref()
 }
 
+/// `nebula tunnel-exec <cloudflared> <port>` (internal, macOS): become
+/// cloudflared. macOS has no parent-death signal, so a detached
+/// `nebula tunnel-watch` stands in for it: it sends cloudflared (this pid,
+/// after the exec) SIGTERM when the daemon exits, even by SIGKILL.
+#[cfg(target_os = "macos")]
+pub fn exec_cloudflared(bin: &std::path::Path, port: u16) -> anyhow::Error {
+    use std::os::unix::process::CommandExt;
+    let Some(parent) = rustix::process::getppid() else {
+        return anyhow::anyhow!("the daemon is gone, not starting cloudflared");
+    };
+    let watcher = std::env::current_exe().and_then(|me| {
+        std::process::Command::new(me)
+            .arg("tunnel-watch")
+            .arg(parent.as_raw_nonzero().get().to_string())
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    });
+    if !watcher.as_ref().is_ok_and(|s| s.success()) {
+        eprintln!("nebula: warning: cannot start the watcher that stops cloudflared with the daemon");
+    }
+    // the daemon may have died in the meantime
+    if rustix::process::getppid() != Some(parent) {
+        return anyhow::anyhow!("the daemon is gone, not starting cloudflared");
+    }
+    let err = std::process::Command::new(bin)
+        .args(cloudflared_args(port))
+        .exec();
+    anyhow::anyhow!("cannot exec {}: {err}", bin.display())
+}
+
+/// `nebula tunnel-watch <daemon> <cloudflared> [--run]` (internal, macOS).
+/// Without `--run` it starts the real watcher in its own process group and
+/// returns at once, so the watcher is not left as a zombie child of
+/// cloudflared (which never reaps it) and is not hit by a Ctrl-C meant for a
+/// foreground daemon.
+#[cfg(target_os = "macos")]
+pub fn tunnel_watch(daemon: u32, cloudflared: u32, run: bool) -> anyhow::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    if run {
+        return Ok(crate::macproc::watch_and_stop(daemon, cloudflared));
+    }
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("tunnel-watch")
+        .arg(daemon.to_string())
+        .arg(cloudflared.to_string())
+        .arg("--run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(0)
+}
+
 /// `nebula tunnel-exec <cloudflared> <port>` (internal): become cloudflared,
 /// with a parent-death signal so it never outlives the daemon.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn exec_cloudflared(bin: &std::path::Path, port: u16) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
     let parent = rustix::process::getppid();
@@ -135,6 +192,9 @@ pub fn find_cloudflared() -> Option<PathBuf> {
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     dirs.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    // Homebrew on Apple Silicon; a launchd agent's PATH does not include it.
+    #[cfg(target_os = "macos")]
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join(".local/bin"));
     }
@@ -232,7 +292,14 @@ pub fn reap_stale_cloudflared(conn: &rusqlite::Connection) {
     };
     let _ = db::set_kv(conn, "cloudflared_pid", "");
     let Ok(pid) = pid.parse::<i32>() else { return };
-    let is_ours = std::fs::read(format!("/proc/{pid}/cmdline"))
+    #[cfg(not(target_os = "macos"))]
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok();
+    #[cfg(target_os = "macos")]
+    let cmdline = u32::try_from(pid)
+        .ok()
+        .and_then(crate::macproc::process_args)
+        .map(|a| a.join(&0u8));
+    let is_ours = cmdline
         .map(|c| {
             let s = String::from_utf8_lossy(&c);
             s.contains("cloudflared") && s.contains("--no-autoupdate") && s.contains("127.0.0.1")

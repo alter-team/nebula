@@ -819,7 +819,26 @@ pub fn pid_is_nebula_daemon(pid: u32) -> bool {
 }
 
 /// Whether `pid` is a live `nebula hook-run` process.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub fn pid_is_hook_runner(pid: i64) -> bool {
+    u32::try_from(pid).ok().is_some_and(|pid| {
+        crate::macproc::alive(pid)
+            && crate::macproc::process_args(pid)
+                .is_some_and(|args| args.iter().any(|a| a == b"hook-run"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn pid_is_nebula_daemon(pid: u32) -> bool {
+    crate::macproc::process_args(pid).is_some_and(|args| {
+        args.first()
+            .is_some_and(|a| String::from_utf8_lossy(a).contains("nebula"))
+            && args.iter().any(|a| a == b"daemon")
+    })
+}
+
+/// Whether `pid` is a live `nebula hook-run` process.
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn pid_is_hook_runner(pid: i64) -> bool {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|c| {
@@ -1213,7 +1232,7 @@ pub struct DaemonInfo {
     pub tunnel_detail: Option<String>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn pid_is_nebula_daemon(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|c| {

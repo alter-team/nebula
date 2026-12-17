@@ -243,6 +243,8 @@ fn serve_over_stdio() {
     assert_eq!(d["via"], json!("go"));
     #[cfg(target_os = "linux")]
     assert!(d["os"].as_str().unwrap().starts_with("Linux "), "{d}");
+    #[cfg(target_os = "macos")]
+    assert!(d["os"].as_str().unwrap().starts_with("Darwin "), "{d}");
     #[cfg(windows)]
     assert!(d["os"].as_str().unwrap().starts_with("Windows "), "{d}");
     assert!(d.get("fetchAddr").is_none() && d.get("fetchAgent").is_none(), "{d}");
@@ -418,6 +420,8 @@ fn fetch_details_only_in_view() {
     let os = d["os"].as_str().unwrap();
     #[cfg(target_os = "linux")]
     assert!(os.starts_with("Linux ") && os.split(' ').count() >= 3, "{os}");
+    #[cfg(target_os = "macos")]
+    assert!(os.starts_with("Darwin ") && os.split(' ').count() >= 3, "{os}");
     #[cfg(windows)]
     assert!(os.split(' ').count() >= 3, "{os}");
     assert!(d.get("tty").is_none());

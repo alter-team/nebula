@@ -7,6 +7,25 @@
 #   E2E_PORT=17411 E2E_PORT2=17412 tests/e2e.sh
 set -u
 
+# Platform shims: the checks below are written once; these hide the
+# differences between Linux (GNU/procps/util-linux) and macOS (BSD tools).
+if [ "$(uname -s)" = Darwin ]; then
+    command -v sha256sum >/dev/null 2>&1 || sha256sum() { shasum -a 256 "$@"; }
+    wc() { command wc "$@" | sed 's/^ *//'; }   # BSD wc pads counts with spaces
+    fmode() { stat -f %Lp "$1"; }
+    now_ns() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time * 1e9'; }
+    command -v timeout >/dev/null 2>&1 || timeout() { local t=$1; shift; perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$t" "$@"; }
+    in_pty() { script -q /dev/null sh -c "$1"; }
+    rss_kb() { ps -o rss= -p "$1" | tr -d ' '; }
+    nonlocal_listeners() { lsof -nP -a -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 && $9 !~ /^127\.0\.0\.1:/'; }
+else
+    fmode() { stat -c %a "$1"; }
+    now_ns() { date +%s%N; }
+    in_pty() { script -qec "$1" /dev/null; }
+    rss_kb() { awk '/VmRSS/ {print $2}' "/proc/$1/status"; }
+    nonlocal_listeners() { ss -Hltn "sport = :$1" 2>/dev/null | grep -v '127.0.0.1' || true; }
+fi
+
 NEBULA=${1:-${NEBULA_BIN:-target/debug/nebula}}
 NEBULA=$(readlink -f "$NEBULA")
 PORT=${E2E_PORT:-17411}
@@ -105,8 +124,14 @@ has "skill has name" "$WORK/skill.md" '^name: nebula$'
 eq "skill.md alias prints the same" "$(sha256sum <"$WORK/skill.md")" "$("$NEBULA" skill.md | sha256sum)"
 "$NEBULA" run x.sh >/dev/null 2>&1; eq "run without target is a usage error" 2 $?
 "$NEBULA" service install --dry-run >"$WORK/svc.out" 2>&1
-has "service install --dry-run shows ExecStart" "$WORK/svc.out" "^ExecStart=\"$NEBULA\" daemon$"
-has "service install --dry-run shows Restart=always" "$WORK/svc.out" '^Restart=always$'
+if [ "$(uname -s)" = Darwin ]; then
+    has "service install --dry-run shows the program" "$WORK/svc.out" "<string>$NEBULA</string>"
+    has "service install --dry-run keeps it alive" "$WORK/svc.out" '<key>KeepAlive</key>'
+    has "service install --dry-run would bootstrap it" "$WORK/svc.out" '^\+ launchctl bootstrap gui/'
+else
+    has "service install --dry-run shows ExecStart" "$WORK/svc.out" "^ExecStart=\"$NEBULA\" daemon$"
+    has "service install --dry-run shows Restart=always" "$WORK/svc.out" '^Restart=always$'
+fi
 
 section "no daemon"
 S=$(mkscript hello <<'EOF'
@@ -123,9 +148,9 @@ start_daemon
 "$NEBULA" status >"$WORK/status.out" 2>&1
 has "status says running" "$WORK/status.out" "daemon: +running .*port $PORT"
 has "status says tunnel disabled" "$WORK/status.out" 'tunnel: +disabled'
-eq "db file mode 600" 600 "$(stat -c %a "$DB")"
-eq "data dir mode 700" 700 "$(stat -c %a "$NEBULA_HOME")"
-eq "listener is on 127.0.0.1 only" "" "$(ss -Hltn "sport = :$PORT" 2>/dev/null | grep -v '127.0.0.1' || true)"
+eq "db file mode 600" 600 "$(fmode "$DB")"
+eq "data dir mode 700" 700 "$(fmode "$NEBULA_HOME")"
+eq "listener is on 127.0.0.1 only" "" "$(nonlocal_listeners "$PORT")"
 for path in / /r /r/ /status /admin /api /list /favicon.ico /r/short /r/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
     /r/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/out /r/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x; do
     eq "GET $path is 404" 404 "$(http_code "$BASE$path")"
@@ -311,7 +336,7 @@ echo "prompt answered with ${#pw} chars"
 EOF
 )
     reg gotty "$S"
-    (sleep 1.5; echo hunter2) | script -qec "'$NEBULA' go $RUN_ID" /dev/null >"$WORK/tty.out" 2>&1
+    (sleep 1.5; echo hunter2) | in_pty "'$NEBULA' go $RUN_ID" >"$WORK/tty.out" 2>&1
     finish
     eq "go with a /dev/tty prompt exit 0" 0 "$RUN_RC"
     has "prompt was answered" "$RUN_OUT" '^prompt answered with 7 chars$'
@@ -324,7 +349,7 @@ echo never
 EOF
 )
     reg gointr "$S"
-    (sleep 2; printf '\003') | script -qec "'$NEBULA' go $RUN_ID" /dev/null >"$WORK/tty.out" 2>&1
+    (sleep 2; printf '\003') | in_pty "'$NEBULA' go $RUN_ID" >"$WORK/tty.out" 2>&1
     finish
     eq "Ctrl-C during go is recorded as exit 130" 130 "$RUN_RC"
     has "output before the interrupt is kept" "$RUN_OUT" '^begin$'
@@ -553,13 +578,13 @@ echo confirmed
 EOF
 )
     reg tty "$S"
-    (sleep 1.5; echo yes) | script -qec "curl -fsS '$RUN_URL' | sh" /dev/null >"$WORK/tty.out" 2>&1
+    (sleep 1.5; echo yes) | in_pty "curl -fsS '$RUN_URL' | sh" >"$WORK/tty.out" 2>&1
     finish
     eq "script that read 'yes' from /dev/tty exit 0" 0 "$RUN_RC"
     has "confirmed" "$RUN_OUT" '^confirmed$'
     has "prompt appeared on the terminal" "$WORK/tty.out" 'Type yes to continue'
     reg tty2 "$S"
-    (sleep 1.5; echo no) | script -qec "curl -fsS '$RUN_URL' | sh" /dev/null >"$WORK/tty.out" 2>&1
+    (sleep 1.5; echo no) | in_pty "curl -fsS '$RUN_URL' | sh" >"$WORK/tty.out" 2>&1
     finish
     eq "answer 'no' aborts with exit 1" 1 "$RUN_RC"
     has "aborted" "$RUN_OUT" '^aborted \(no\)$'
@@ -576,7 +601,7 @@ echo never
 EOF
 )
     reg intr "$S"
-    (sleep 2.5; printf '\003') | script -qec "curl -fsS '$RUN_URL' | sh" /dev/null >"$WORK/tty.out" 2>&1
+    (sleep 2.5; printf '\003') | in_pty "curl -fsS '$RUN_URL' | sh" >"$WORK/tty.out" 2>&1
     finish
     eq "interrupted run reports exit 130" 130 "$RUN_RC"
     has "output before the interrupt is kept" "$RUN_OUT" '^begin$'
@@ -832,7 +857,7 @@ for i in $(seq 1 40); do
     pids="$pids $!"
 done
 sleep 1
-rss_during=$(awk '/VmRSS/ {print $2}' "/proc/$DAEMON_PID/status")
+rss_during=$(rss_kb "$DAEMON_PID")
 wait $pids 2>/dev/null
 el=$(( $(date +%s) - t0 ))
 [ "$el" -le 15 ] && ok "40 x 8 MiB to an unknown token were turned away in $el s" || bad "flood took $el s"
@@ -864,7 +889,7 @@ eq "list -n 0 is rejected as a usage error" 2 $?
 eq "list -n 1 shows one run" 2 "$("$NEBULA" list -n 1 | wc -l)"
 mkdir -m 755 "$WORK/home-loose"
 NEBULA_HOME="$WORK/home-loose" "$NEBULA" list >/dev/null
-eq "an existing data dir is tightened to 700" 700 "$(stat -c %a "$WORK/home-loose")"
+eq "an existing data dir is tightened to 700" 700 "$(fmode "$WORK/home-loose")"
 
 section "lost runs"
 H="$WORK/hook"
@@ -1053,10 +1078,19 @@ eq "--detach without a hook still succeeds" 0 $?
 has "but warns" "$WORK/detach2.out" 'warning: --detach without --tmux or --on-done'
 "$NEBULA" cancel "$(sed -n 's/^nebula: run \([0-9]*\) .*registered.*/\1/p' "$WORK/detach2.out")" >/dev/null
 
-section "--detach clipboard holder (no display: must not linger)"
-env -u DISPLAY -u WAYLAND_DISPLAY "$NEBULA" run --local --detach --on-done true "$WORK/hello.sh" >"$WORK/detach3.out" 2>&1
-eq "exit 0" 0 $?
-has "holder reported: no display" "$WORK/detach3.out" 'not copied to the clipboard: this session has no display'
+if [ "$(uname -s)" = Darwin ]; then
+    section "--detach clipboard holder (pbcopy keeps the content: must not linger)"
+    saved_clip=$(pbpaste 2>/dev/null)
+    "$NEBULA" run --local --detach --on-done true "$WORK/hello.sh" >"$WORK/detach3.out" 2>&1
+    eq "exit 0" 0 $?
+    has "holder reported: copied with pbcopy" "$WORK/detach3.out" 'copied to the clipboard \(pbcopy'
+    printf '%s' "$saved_clip" | pbcopy
+else
+    section "--detach clipboard holder (no display: must not linger)"
+    env -u DISPLAY -u WAYLAND_DISPLAY "$NEBULA" run --local --detach --on-done true "$WORK/hello.sh" >"$WORK/detach3.out" 2>&1
+    eq "exit 0" 0 $?
+    has "holder reported: no display" "$WORK/detach3.out" 'not copied to the clipboard: this session has no display'
+fi
 sleep 0.5
 eq "no clipboard holder process left" 0 "$(pgrep -f "$NEBULA clipboard-hold" | wc -l)"
 "$NEBULA" cancel "$(sed -n 's/^nebula: run \([0-9]*\) .*registered.*/\1/p' "$WORK/detach3.out")" >/dev/null
@@ -1147,18 +1181,18 @@ fi
 
 section "slow hooks do not block the human; dead runners are noticed"
 reg slowhook "$WORK/hello.sh" --on-done 'sleep 20.25'
-t0=$(date +%s%N)
+t0=$(now_ns)
 "$NEBULA" go "$RUN_ID" >/dev/null 2>&1 </dev/null
-el=$(( ($(date +%s%N) - t0) / 1000000 ))
+el=$(( ($(now_ns) - t0) / 1000000 ))
 finish
 [ "$el" -lt 5000 ] && ok "nebula go returned in $el ms despite a 20 s hook" || bad "nebula go waited $el ms for its hook"
 wait_for 5 sh -c "'$NEBULA' show $RUN_ID | grep -q 'still running (runner pid'" && ok "show: hook still running, with the runner's pid" || bad "show: hook running" "$("$NEBULA" show "$RUN_ID" | grep '^hook')"
 pkill -x -f 'sleep 20.25'
 export NEBULA_HOME="$WORK/home-nodaemon"
 reg slowcancel "$WORK/hello.sh" --on-done 'sleep 31.5; echo fired >>'"'$H.dead.count'"
-t0=$(date +%s%N)
+t0=$(now_ns)
 "$NEBULA" cancel "$RUN_ID" >/dev/null
-el=$(( ($(date +%s%N) - t0) / 1000000 ))
+el=$(( ($(now_ns) - t0) / 1000000 ))
 finish
 [ "$el" -lt 5000 ] && ok "nebula cancel (no daemon) returned in $el ms despite a slow hook" || bad "nebula cancel waited $el ms"
 wait_for 5 sh -c "[ -n \"\$(sqlite3 -cmd '.timeout 5000' '$NEBULA_HOME/nebula.db' 'select hook_pid from runs where id=$RUN_ID')\" ]"
@@ -1218,14 +1252,14 @@ section "NEBULA_HOME pointing at somebody else's directory"
 mkdir -m 755 "$WORK/shared-dir"
 echo notes >"$WORK/shared-dir/notes.txt"
 NEBULA_HOME="$WORK/shared-dir" "$NEBULA" list >/dev/null 2>"$WORK/shared.err"
-eq "a directory with other files is not chmodded" 755 "$(stat -c %a "$WORK/shared-dir")"
+eq "a directory with other files is not chmodded" 755 "$(fmode "$WORK/shared-dir")"
 has "but a warning is printed" "$WORK/shared.err" 'accessible to other users.*left alone'
-eq "the database file is still 0600" 600 "$(stat -c %a "$WORK/shared-dir/nebula.db")"
+eq "the database file is still 0600" 600 "$(fmode "$WORK/shared-dir/nebula.db")"
 mkdir -m 755 "$WORK/own-dir"
 NEBULA_HOME="$WORK/own-dir" "$NEBULA" list >/dev/null 2>&1
 chmod 755 "$WORK/own-dir"
 NEBULA_HOME="$WORK/own-dir" "$NEBULA" list >/dev/null 2>"$WORK/own.err"
-eq "a directory holding only nebula's files is tightened to 0700" 700 "$(stat -c %a "$WORK/own-dir")"
+eq "a directory holding only nebula's files is tightened to 0700" 700 "$(fmode "$WORK/own-dir")"
 eq "without a warning" 0 "$(wc -c <"$WORK/own.err")"
 
 section "multi-use links (--uses)"
