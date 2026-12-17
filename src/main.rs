@@ -7,6 +7,8 @@ mod daemon;
 mod db;
 mod go;
 mod hooks;
+#[cfg(target_os = "macos")]
+mod macproc;
 mod motherapp;
 mod service;
 mod tunnel;
@@ -192,6 +194,16 @@ enum Cmd {
         cloudflared: std::path::PathBuf,
         port: u16,
     },
+    /// Stop cloudflared when the daemon exits (internal, macOS: no parent-death signal)
+    #[cfg(target_os = "macos")]
+    #[command(name = "tunnel-watch", hide = true)]
+    TunnelWatch {
+        daemon: u32,
+        cloudflared: u32,
+        /// Do the watching (without it: start a detached watcher and return)
+        #[arg(long)]
+        run: bool,
+    },
     /// Report what is on the clipboard and through which backend (diagnostic)
     #[command(name = "clipboard-check", hide = true)]
     ClipboardCheck,
@@ -322,6 +334,12 @@ fn main() {
         },
         #[cfg(windows)]
         Cmd::ServiceRun { env } => service::service_run(&env),
+        #[cfg(target_os = "macos")]
+        Cmd::TunnelWatch {
+            daemon,
+            cloudflared,
+            run,
+        } => tunnel::tunnel_watch(daemon, cloudflared, run),
         Cmd::ClipboardCheck => match clipboard::read_back() {
             Ok((text, how)) => {
                 println!("backend: {how}");

@@ -148,8 +148,14 @@ impl Sig {
     }
 }
 
+/// All descendants of `pid` (children, their children, ...) from libproc.
+#[cfg(target_os = "macos")]
+pub fn descendants(pid: u32) -> Vec<u32> {
+    descendants_in(pid, &crate::macproc::parent_table())
+}
+
 /// All descendants of `pid` (children, their children, ...) from /proc.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn descendants(pid: u32) -> Vec<u32> {
     let mut parent_of: Vec<(u32, u32)> = Vec::new();
     if let Ok(dir) = std::fs::read_dir("/proc") {
@@ -170,11 +176,16 @@ pub fn descendants(pid: u32) -> Vec<u32> {
             }
         }
     }
+    descendants_in(pid, &parent_of)
+}
+
+#[cfg(unix)]
+fn descendants_in(pid: u32, parent_of: &[(u32, u32)]) -> Vec<u32> {
     let mut found = vec![pid];
     let mut i = 0;
     while i < found.len() {
         let cur = found[i];
-        for (p, pp) in &parent_of {
+        for (p, pp) in parent_of {
             if *pp == cur && !found.contains(p) {
                 found.push(*p);
             }
@@ -211,7 +222,16 @@ pub fn signal_tree(pid: u32, sig: Sig) {
     crate::winproc::kill_tree(pid, code);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub fn hostname() -> String {
+    crate::macproc::uname()
+        .map(|u| u.1)
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -250,7 +270,15 @@ pub fn username() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub fn username() -> String {
+    let uid = rustix::process::geteuid().as_raw();
+    crate::macproc::user_name(uid)
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| format!("uid{uid}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn username() -> String {
     let uid = rustix::process::geteuid().as_raw();
     if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
@@ -305,8 +333,26 @@ pub fn local_os() -> String {
     clean_ascii(&crate::winproc::os_version(), 120)
 }
 
+/// The terminal on stdin (`/dev/ttys003`), if there is one.
+#[cfg(target_os = "macos")]
+pub fn stdin_tty() -> Option<String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    let name = clean_ascii(&crate::macproc::ttyname(0)?, 64);
+    name.starts_with("/dev/").then_some(name)
+}
+
+/// This machine's `uname -srm` (`Darwin 25.6.0 arm64`).
+#[cfg(target_os = "macos")]
+pub fn local_os() -> String {
+    let (sys, _, rel, mach) = crate::macproc::uname().unwrap_or_default();
+    clean_ascii(&format!("{sys} {rel} {mach}"), 120)
+}
+
 /// The terminal on stdin (`/dev/pts/3`), if there is one.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn stdin_tty() -> Option<String> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
@@ -318,7 +364,7 @@ pub fn stdin_tty() -> Option<String> {
 }
 
 /// This machine's `uname -srm`, from /proc (no process is started).
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn local_os() -> String {
     let read = |f: &str| {
         std::fs::read_to_string(format!("/proc/sys/kernel/{f}"))
@@ -411,9 +457,12 @@ mod tests {
         let _ = child.wait();
         std::thread::sleep(std::time::Duration::from_millis(200));
         for k in kids {
+            #[cfg(not(target_os = "macos"))]
             let gone = std::fs::read_to_string(format!("/proc/{k}/stat"))
                 .map(|s| s.contains(") Z "))
                 .unwrap_or(true);
+            #[cfg(target_os = "macos")]
+            let gone = !crate::macproc::alive(k);
             assert!(gone, "child {k} survived");
         }
     }
@@ -430,6 +479,8 @@ mod tests {
         let os = local_os();
         #[cfg(target_os = "linux")]
         assert!(os.starts_with("Linux ") && os.split(' ').count() == 3, "{os}");
+        #[cfg(target_os = "macos")]
+        assert!(os.starts_with("Darwin ") && os.split(' ').count() == 3, "{os}");
         #[cfg(windows)]
         assert!(os.starts_with("Windows ") && os.split(' ').count() == 3, "{os}");
     }

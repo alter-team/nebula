@@ -505,6 +505,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "rusqlite",
  "rustix",
  "serde_json",

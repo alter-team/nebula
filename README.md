@@ -42,7 +42,8 @@ Needs Rust (built with 1.94), a C compiler (bundled SQLite), and `cloudflared` i
 ```sh
 cargo build --release
 install -m 755 target/release/nebula ~/.local/bin/nebula    # or anywhere in PATH
-nebula service install        # writes ~/.config/systemd/user/nebula.service, enables and starts it
+nebula service install        # Linux: writes ~/.config/systemd/user/nebula.service, enables and starts it
+                              # (macOS: a launchd agent, Windows: a scheduled task, see below)
 nebula status
 ```
 
@@ -55,6 +56,18 @@ mkdir -p ~/.claude/skills/nebula && nebula skill > ~/.claude/skills/nebula/SKILL
 ```
 
 Clipboard: uses `wl-copy`, `xclip` or `xsel` if installed; otherwise the Wayland data-control protocol; otherwise X11 (XWayland on GNOME). No external tool is required. The clipboard content lives in the `nebula run` process, so it is available until that command exits.
+
+### macOS
+
+Nebula builds and runs natively on macOS (tested on macOS 26, Apple Silicon; `cargo build --release`). Everything works as on Linux, including `nebula go` with `sudo`, `--tmux` and `--on-done`; the far side still gets the same POSIX `sh` one-liner and wrapper. What differs on this side:
+
+- **Needs** `cloudflared` (`brew install cloudflared`; found in `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, or `NEBULA_CLOUDFLARED`).
+- **Database**: `~/.local/share/nebula/nebula.db`, as on Linux (`NEBULA_HOME` / `XDG_DATA_HOME` still apply), with the same 0700/0600 modes.
+- **Daemon**: `nebula daemon` in a terminal, or `nebula service install` (`--dry-run` prints it), which writes the launchd agent `~/Library/LaunchAgents/io.github.alter-team.nebula.plist` and loads it with `launchctl bootstrap gui/<uid>`. It starts at login and is restarted if it exits (`KeepAlive`, 2 s throttle); `AbandonProcessGroup` keeps still-running completion hooks alive when it stops, like `KillMode=process`. launchd has no journal, so the daemon logs to `daemon.log` next to the database. `nebula service status` / `uninstall` query and remove it (`launchctl print` / `bootout`).
+- **cloudflared** cannot get a parent-death signal (Linux only). Instead `nebula tunnel-exec` starts a small detached `nebula tunnel-watch` before it execs cloudflared; the watcher waits on both pids with kqueue and sends cloudflared SIGTERM when the daemon exits, even by SIGKILL. A leftover from an earlier daemon is still stopped on the next start (its command line is checked first).
+- **Processes** are found through libproc and `sysctl(KERN_PROCARGS2)` instead of `/proc` (stopping a `nebula go` script and what it started, recognising the daemon and hook runners); hostname, OS (`Darwin <release> <arch>`), terminal (`/dev/ttys003`) and user name come from `uname`, `ttyname` and the directory service.
+- **Clipboard**: `pbcopy`. The pasteboard keeps the content after `nebula run` exits, so no holder process is needed with `--detach`.
+- **Tests**: `cargo test` runs everything, including `tests/e2e.sh`, which needs `wget` (`brew install wget`); `tmux` and `busybox` sections run when installed.
 
 ### Windows
 
@@ -241,7 +254,7 @@ The end-to-end script uses `curl`, `wget`, `sqlite3`, and, when installed, `busy
 
 ## Limits
 
-- Linux (systemd user service, `/proc`) and Windows (see "Windows" above); other Unixes are untested.
+- Linux (systemd user service, `/proc`), macOS and Windows (see "macOS" and "Windows" above); other Unixes are untested.
 - `nebula cancel` cannot stop a script that is already running on a remote machine; it only invalidates the run. A local `nebula go` run is stopped together with the processes it started (SIGTERM, SIGKILL after 5 s). They are found through `/proc` rather than by process group, because the script has to stay in the terminal's foreground group for `sudo` and `/dev/tty`; processes running as root through `sudo`, and ones that detached themselves, cannot be signalled.
 - When the far-side wrapper is killed, the script's own shell is stopped (TERM, then KILL after 5 s), but commands that shell had started may run on.
 - Output passes through pipes/files, not a pty, so programs see a non-terminal stdout (no colours, block buffering in some tools).

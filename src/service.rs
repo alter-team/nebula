@@ -4,10 +4,10 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub const UNIT_NAME: &str = "nebula.service";
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn unit_path() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(d) => PathBuf::from(d),
@@ -22,7 +22,7 @@ pub fn unit_path() -> Result<PathBuf> {
 }
 
 /// Quote a value for a systemd unit file (`ExecStart=` word or `Environment=` item).
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn unit_quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
@@ -39,7 +39,7 @@ fn unit_quote(s: &str) -> String {
 }
 
 /// The unit file text. `env` holds NEBULA_* settings to carry into the service.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn unit_text(exe: &Path, env: &[(String, String)]) -> String {
     let mut s = String::new();
     s.push_str("[Unit]\n");
@@ -71,6 +71,187 @@ pub fn unit_text(exe: &Path, env: &[(String, String)]) -> String {
     s
 }
 
+#[cfg(target_os = "macos")]
+pub const LABEL: &str = "io.github.alter-team.nebula";
+
+#[cfg(target_os = "macos")]
+pub fn plist_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .context("HOME is not set")?;
+    Ok(PathBuf::from(home)
+        .join("Library/LaunchAgents")
+        .join(format!("{LABEL}.plist")))
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The launchd agent. `KeepAlive` + `ThrottleInterval` are systemd's
+/// `Restart=always` + `RestartSec=2`; `AbandonProcessGroup` is its
+/// `KillMode=process`: stopping the daemon must not kill completion hooks
+/// still running in their detached `nebula hook-run` processes. cloudflared
+/// dies with the daemon anyway (its `tunnel-watch`). launchd has no journal,
+/// so output goes to `log` (daemon.log next to the database).
+#[cfg(target_os = "macos")]
+pub fn plist_text(exe: &Path, env: &[(String, String)], log: &Path) -> String {
+    let string = |v: &str| format!("<string>{}</string>", xml_escape(v));
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str(
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    );
+    s.push_str("<plist version=\"1.0\">\n<dict>\n");
+    s.push_str(&format!("  <key>Label</key>\n  {}\n", string(LABEL)));
+    s.push_str("  <key>ProgramArguments</key>\n  <array>\n");
+    s.push_str(&format!("    {}\n", string(&exe.to_string_lossy())));
+    s.push_str(&format!("    {}\n", string("daemon")));
+    s.push_str("  </array>\n");
+    if !env.is_empty() {
+        s.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+        for (k, v) in env {
+            s.push_str(&format!("    <key>{}</key>\n    {}\n", xml_escape(k), string(v)));
+        }
+        s.push_str("  </dict>\n");
+    }
+    s.push_str("  <key>RunAtLoad</key>\n  <true/>\n");
+    s.push_str("  <key>KeepAlive</key>\n  <true/>\n");
+    s.push_str("  <key>ThrottleInterval</key>\n  <integer>2</integer>\n");
+    s.push_str("  <key>AbandonProcessGroup</key>\n  <true/>\n");
+    s.push_str("  <key>ProcessType</key>\n  <string>Background</string>\n");
+    let log = log.to_string_lossy();
+    s.push_str(&format!("  <key>StandardOutPath</key>\n  {}\n", string(&log)));
+    s.push_str(&format!("  <key>StandardErrorPath</key>\n  {}\n", string(&log)));
+    s.push_str("</dict>\n</plist>\n");
+    s
+}
+
+#[cfg(target_os = "macos")]
+fn gui_domain() -> String {
+    format!("gui/{}", rustix::process::getuid().as_raw())
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str], dry_run: bool) -> Result<bool> {
+    println!("+ launchctl {}", args.join(" "));
+    if dry_run {
+        return Ok(true);
+    }
+    let status = Command::new("launchctl")
+        .args(args)
+        .status()
+        .context("cannot run launchctl")?;
+    Ok(status.success())
+}
+
+/// Whether the agent is loaded in this user's GUI domain.
+#[cfg(target_os = "macos")]
+fn loaded() -> bool {
+    Command::new("launchctl")
+        .args(["print", &format!("{}/{LABEL}", gui_domain())])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// `bootout` returns before the job is fully gone; a `bootstrap` right after
+/// it fails ("Input/output error"). Wait for it, at most 10 s.
+#[cfg(target_os = "macos")]
+fn wait_unloaded() {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while loaded() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn install(dry_run: bool) -> Result<i32> {
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .context("cannot determine the path of this executable")?;
+    let path = plist_path()?;
+    let data = crate::db::data_dir()?;
+    let log = data.join("daemon.log");
+    let text = plist_text(&exe, &carried_env(), &log);
+    let domain = gui_domain();
+    let target = format!("{domain}/{LABEL}");
+    if dry_run {
+        println!("# would write {}:", path.display());
+        print!("{text}");
+    } else {
+        let dir = path.parent().context("plist path has no parent")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        // The log lives next to the database; create that directory privately
+        // (and the database with it) before launchd opens the log file.
+        drop(crate::db::open_in(&data)?);
+        std::fs::write(&path, &text).with_context(|| format!("cannot write {}", path.display()))?;
+        println!("wrote {}", path.display());
+    }
+    // A loaded agent keeps its old definition and binary: unload it first so
+    // the new plist takes effect (systemd: daemon-reload + restart).
+    if dry_run || loaded() {
+        let _ = launchctl(&["bootout", &target], dry_run)?;
+        if !dry_run {
+            wait_unloaded();
+        }
+    }
+    let plist = path.to_string_lossy();
+    if !launchctl(&["bootstrap", &domain, &plist], dry_run)? {
+        bail!("launchctl bootstrap {domain} {plist} failed");
+    }
+    if !dry_run {
+        println!("nebula service installed (log: {}); check it with: nebula status", log.display());
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn uninstall(dry_run: bool) -> Result<i32> {
+    let path = plist_path()?;
+    let target = format!("{}/{LABEL}", gui_domain());
+    if dry_run || loaded() {
+        let _ = launchctl(&["bootout", &target], dry_run)?;
+        if !dry_run {
+            wait_unloaded();
+        }
+    }
+    if dry_run {
+        println!("# would remove {}", path.display());
+    } else if path.exists() {
+        std::fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+        println!("removed {}", path.display());
+    } else {
+        println!("{} does not exist, nothing to remove", path.display());
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn status() -> Result<i32> {
+    let path = plist_path()?;
+    if !path.exists() {
+        println!("not installed ({} does not exist)", path.display());
+        return Ok(3);
+    }
+    println!("agent file: {}", path.display());
+    if !loaded() {
+        println!("not loaded (run `nebula service install` again)");
+        return Ok(3);
+    }
+    let status = Command::new("launchctl")
+        .args(["print", &format!("{}/{LABEL}", gui_domain())])
+        .status()
+        .context("cannot run launchctl")?;
+    Ok(status.code().unwrap_or(1))
+}
+
 /// NEBULA_* variables set right now that the daemon should also see.
 fn carried_env() -> Vec<(String, String)> {
     [
@@ -90,7 +271,7 @@ fn carried_env() -> Vec<(String, String)> {
     .collect()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn systemctl(args: &[&str], dry_run: bool) -> Result<bool> {
     println!("+ systemctl --user {}", args.join(" "));
     if dry_run {
@@ -104,7 +285,7 @@ fn systemctl(args: &[&str], dry_run: bool) -> Result<bool> {
     Ok(status.success())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn install(dry_run: bool) -> Result<i32> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
@@ -142,7 +323,7 @@ pub fn install(dry_run: bool) -> Result<i32> {
     Ok(0)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn uninstall(dry_run: bool) -> Result<i32> {
     let path = unit_path()?;
     if path.exists() || dry_run {
@@ -160,7 +341,7 @@ pub fn uninstall(dry_run: bool) -> Result<i32> {
     Ok(0)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn status() -> Result<i32> {
     let path = unit_path()?;
     if !path.exists() {
@@ -175,7 +356,7 @@ pub fn status() -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "macos")))]
 mod tests {
     use super::*;
 
